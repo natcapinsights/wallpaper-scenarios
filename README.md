@@ -4,6 +4,18 @@ An [InVEST](https://naturalcapitalproject.stanford.edu/software/invest) plugin t
 
 Each **scenario** is a polygon marking a region of a raster, such as a patch of restored forest or a farm with a given crop rotation. Each **parcel** is a polygon that names a scenario. The model fills every parcel with its scenario's region, repeated like wallpaper. It does this for each raster you list, for example several land cover maps or a land cover map and the rasters derived from it.
 
+## How it works
+
+![Three maps of the same landscape. 1: two scenario boxes, one around a field with tree rows labeled agroforestry and one around a tree-ringed pond labeled wetland. 2: three parcel polygons, two labeled agroforestry and one wetland. 3: the output, with the two agroforestry parcels filled with repeating tree rows and the wetland parcel filled with a grid of tree-ringed ponds.](docs/figures/how_it_works.png)
+
+The model takes two polygon vectors, and both use a `scenario` field, in different roles:
+
+1. **Scenarios: where to copy from.** Each polygon outlines an example of a land use you want to spread, somewhere in your raster: here, a field with tree rows (`agroforestry`) and a pond ringed by trees (`wetland`). The pixels inside its bounding box become that scenario's *tile*. There is one polygon per scenario, and its `scenario` value is the scenario's name.
+2. **Parcels: where to paste to.** Each polygon is an area to convert, and its `scenario` value says which scenario to convert it to. Parcels can be any shape, and many parcels can use the same scenario.
+3. **Output.** Each parcel is filled with its scenario's tile, repeated. Everything outside the parcels, including the scenario regions themselves, is unchanged.
+
+The same scenarios and parcels are applied to every raster in the rasters table. For example, wallpaper a land cover map and a carbon map together, and they stay consistent with each other.
+
 ## Installation
 
 In the InVEST Workbench, choose **Manage plugins**, then add this plugin from its git URL:
@@ -46,7 +58,17 @@ The scenarios and parcels may be in coordinate systems other than the rasters'; 
 
 ## How tiles are placed
 
-The tile pattern is anchored at each raster's upper-left corner, not at each parcel. A raster pixel at (row, col) inside a parcel takes the tile pixel at (row mod tile height, col mod tile width). Parcels next to each other therefore continue one seamless pattern. If parcels overlap, the one later in the parcels vector wins.
+![A pixel grid. A 3-by-4 scenario box holds tile pixels A to L. Dashed lines divide the whole raster into 3-by-4 cells starting at its upper-left corner. Two adjacent parcels are filled with the letters A to L in the position each pixel holds within its dashed cell, so the pattern runs across both parcels without a seam.](docs/figures/tile_placement.png)
+
+Picture the whole raster covered in copies of the tile, laid edge to edge starting at its upper-left corner (the dashed cells above). Each parcel pixel takes the tile pixel from the copy it falls in: the pixel at (row, col) takes tile pixel (row mod tile height, col mod tile width).
+
+So:
+
+- The pattern is anchored to the raster, not to each parcel or to the scenario box. A parcel's edge can cut through a tile, as the partial ponds at the edges of the wetland parcel above show.
+- Parcels next to each other continue one seamless pattern (parcels 1 and 2 above).
+- If parcels overlap, the one later in the parcels vector wins.
+
+For a seamless repeat, draw the scenario box so that the pattern inside it tiles cleanly. In the example, the agroforestry box is a whole number of tree-row spacings wide.
 
 ## Outputs
 
@@ -62,4 +84,10 @@ The tile pattern is anchored at each raster's upper-left corner, not at each par
 ```
 pip install -e ".[test]"
 pytest tests
+```
+
+The figures in this README are made by running the plugin on a synthetic landscape:
+
+```
+python docs/make_figures.py
 ```
