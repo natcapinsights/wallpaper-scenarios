@@ -1,340 +1,400 @@
-"""Tile a raster by another raster in an area defined by a mask."""
+"""Wallpaper Scenarios: tile a region of a raster into parcels.
 
-import argparse
+For each raster in the rasters table, a "tile" is cut from the raster under
+the bounding box of every scenario polygon. Each parcel polygon names a
+scenario; the pixels under it are filled with that scenario's tile, repeated
+across the whole raster and anchored at the raster's upper-left corner.
+"""
+
+from __future__ import annotations
+
 import logging
+import math
 import os
-import sys
+from dataclasses import dataclass
+from pathlib import Path
 
-from osgeo import gdal
+import numpy as np
 import pygeoprocessing
-import numpy
-import geopandas as gpd
+from natcap.invest import validation
+from osgeo import gdal, ogr
 
-gdal.SetCacheMax(2**27)
-
-logging.basicConfig(
-    level=logging.DEBUG,
-    format=(
-        "%(asctime)s (%(relativeCreated)d) %(levelname)s %(name)s"
-        " [%(funcName)s:%(lineno)d] %(message)s"
-    ),
-    stream=sys.stdout,
-)
+from .model_spec import MODEL_SPEC, SCENARIO_FIELD
 
 LOGGER = logging.getLogger(__name__)
 
-
-def _makedirs(dir_path):
-    """Make a directory at `dir_path`."""
-    try:
-        os.makedirs(dir_path)
-    except OSError:
-        pass
-
-
-def _get_vector_fields(vector_path, field_name):
-    """Return list of unique values in `field_name` in `vector_path`."""
-    vector = gdal.OpenEx(str(vector_path), gdal.OF_VECTOR)
-    layer = vector.GetLayer()
-    return {feature.GetField(field_name) for feature in layer}
-
-
-def _extract_intersecting_array_from_raster(
-    feature, feature_projection_wkt, raster_path
-):
-    """Extract numpy array from the raster that intersects with the feature.
-
-    Args:
-        feature (ogr.Feature): feature to use as a georeference to extract
-            the array.
-        feature_projection_wkt (str): a WKT form of the feature SRS.
-        raster_path (pathlike): path to raster to extract the intersecting
-            bounding box from.
-
-    """
-    raster_info = pygeoprocessing.get_raster_info(str(raster_path))
-    raster_info = pygeoprocessing.get_raster_info(str(raster_path))
-    raster = gdal.OpenEx(str(raster_path), gdal.OF_RASTER)
-    raster_gt_inv = gdal.InvGeoTransform(raster_info["geotransform"])
-
-    # get the boundary of the feature in non-interleaved format,
-    # .GetEnvelope returns in interleaved i.e.
-    # (x_min, x_max, y_min, y_max) to
-    # (x_min, y_min, x_max, y_max)
-    scenario_boundary = [
-        feature.GetGeometryRef().GetEnvelope()[i] for i in [0, 2, 1, 3]
-    ]
-    scenario_bb = pygeoprocessing.transform_bounding_box(
-        scenario_boundary, feature_projection_wkt, raster_info["projection_wkt"]
-    )
-
-    x_min, y_min = [
-        int(v)
-        for v in gdal.ApplyGeoTransform(raster_gt_inv, scenario_bb[0], scenario_bb[3])
-    ]
-    x_max, y_max = [
-        int(v)
-        for v in gdal.ApplyGeoTransform(raster_gt_inv, scenario_bb[2], scenario_bb[1])
-    ]
-
-    array = raster.ReadAsArray(
-        xoff=x_min, yoff=y_min, xsize=x_max - x_min, ysize=y_max - y_min
-    )
-    return array
+# Field of the intermediate parcels vector holding the scenario id to burn.
+SCENARIO_ID_FIELD = "scenario_id"
+# Value in the parcel mask meaning "no parcel here". Scenario ids start at 1.
+MASK_NODATA = 0
+# Pixels read and written per window: several 256x256 GeoTIFF blocks, so the
+# blocks of one window compress in parallel.
+WINDOW_PIXELS = 2**22
+# pygeoprocessing's tiled, LZW-compressed GeoTIFF defaults, compressing on all
+# cores.
+GTIFF_CREATION_OPTIONS = (
+    pygeoprocessing.geoprocessing.DEFAULT_GTIFF_CREATION_TUPLE_OPTIONS[0],
+    (
+        *pygeoprocessing.geoprocessing.DEFAULT_GTIFF_CREATION_TUPLE_OPTIONS[1],
+        "NUM_THREADS=ALL_CPUS",
+    ),
+)
 
 
-def _create_vector_mask(base_raster_path, vector_path, target_mask_raster_path):
-    """Create a nodata/1 mask of `raster` that is 1 where vector covers.
+@dataclass(frozen=True)
+class Scenario:
+    """A scenario polygon: its id, name and bounding box."""
+
+    id: int
+    name: str
+    bounds: tuple[float, float, float, float]  # x_min, y_min, x_max, y_max
+
+
+def execute(args: dict) -> dict:
+    """Wallpaper Scenarios.
 
     Args:
-        base_raster_path (pathlike): path to base raster to use as size/projection
-            for `target_mask_raster_path`.
-        vector_path (pathlike): path to vector to use as mask for base
-        target_mask_raster_path (pathlike): file that is created that is nodata
-            by default and 1 where vector intersects.
+        args['workspace_dir'] (str): output directory.
+        args['results_suffix'] (str): optional suffix for output file names.
+        args['n_workers'] (int): optional taskgraph n_workers.
+        args['rasters_table_path'] (str): CSV with columns ``name`` and
+            ``raster_path`` listing the rasters to wallpaper.
+        args['scenarios_vector_path'] (str): polygons with a ``scenario``
+            name field; each marks the region of every raster to use as that
+            scenario's tile.
+        args['parcels_vector_path'] (str): polygons with a ``scenario``
+            field naming the scenario to fill each with.
 
     Returns:
-        None.
+        The file registry: a dictionary of the output paths.
 
     """
+    args, file_registry, task_graph = MODEL_SPEC.setup(args)
+
+    rasters = MODEL_SPEC.get_input("rasters_table_path").get_validated_dataframe(
+        args["rasters_table_path"]
+    )["raster_path"]
+    scenarios, scenarios_wkt = _read_scenarios(Path(args["scenarios_vector_path"]))
+    LOGGER.info(
+        "%d rasters, %d scenarios: %s",
+        len(rasters),
+        len(scenarios),
+        ", ".join(s.name for s in scenarios),
+    )
+
+    parcels_task = task_graph.add_task(
+        func=_write_parcels_with_scenario_ids,
+        kwargs={
+            "parcels_vector_path": args["parcels_vector_path"],
+            "scenario_name_to_id": {s.name: s.id for s in scenarios},
+            "target_vector_path": file_registry["parcels_scenario_id"],
+        },
+        target_path_list=[file_registry["parcels_scenario_id"]],
+        task_name="assign scenario ids to parcels",
+    )
+
+    # Task kwargs are str, not Path: taskgraph only recognizes str file paths
+    # when deciding whether inputs changed since the last run.
+    # Rasters on the same grid share one parcel mask.
+    mask_tasks_by_grid = {}
+    for name, raster_path in rasters.items():
+        info = pygeoprocessing.get_raster_info(raster_path)
+        grid = (tuple(info["geotransform"]), tuple(info["raster_size"]), info["projection_wkt"])
+        if grid not in mask_tasks_by_grid:
+            mask_path = file_registry["parcel_mask_[NAME]", name]
+            mask_tasks_by_grid[grid] = (
+                mask_path,
+                task_graph.add_task(
+                    func=_rasterize_parcels,
+                    kwargs={
+                        "parcels_vector_path": file_registry["parcels_scenario_id"],
+                        "base_raster_path": raster_path,
+                        "target_mask_path": mask_path,
+                        "datatype": _mask_datatype(len(scenarios)),
+                    },
+                    target_path_list=[mask_path],
+                    dependent_task_list=[parcels_task],
+                    task_name=f"rasterize parcels on the grid of {name}",
+                ),
+            )
+        mask_path, mask_task = mask_tasks_by_grid[grid]
+
+        target_path = file_registry["wallpaper_[NAME]", name]
+        task_graph.add_task(
+            func=_wallpaper_raster,
+            kwargs={
+                "base_raster_path": raster_path,
+                "mask_raster_path": mask_path,
+                "scenarios": scenarios,
+                "scenarios_wkt": scenarios_wkt,
+                "target_raster_path": target_path,
+            },
+            target_path_list=[target_path],
+            dependent_task_list=[mask_task],
+            task_name=f"wallpaper {name}",
+        )
+
+    task_graph.close()
+    task_graph.join()
+    LOGGER.info("Done!")
+    return file_registry.registry
+
+
+@validation.invest_validator
+def validate(args, limit_to=None):
+    """Validate args against the model spec, and check scenario names."""
+    warnings = validation.validate(args, MODEL_SPEC)
+    invalid_keys = validation.get_invalid_keys(warnings)
+    if (
+        args.get("scenarios_vector_path")
+        and "scenarios_vector_path" not in invalid_keys
+        and limit_to in (None, "scenarios_vector_path")
+    ):
+        try:
+            _read_scenarios(Path(args["scenarios_vector_path"]))
+        except ValueError as error:
+            warnings.append((["scenarios_vector_path"], str(error)))
+    return warnings
+
+
+def _read_scenarios(vector_path: Path) -> tuple[list[Scenario], str]:
+    """Read the scenario polygons, numbering them from 1 in layer order.
+
+    Returns:
+        The scenarios, and the WKT of the vector's coordinate system.
+
+    Raises:
+        ValueError if a scenario name is empty or repeated.
+
+    """
+    vector = gdal.OpenEx(os.fspath(vector_path), gdal.OF_VECTOR)
+    layer = vector.GetLayer()
+    scenarios = []
+    seen = set()
+    for scenario_id, feature in enumerate(layer, start=1):
+        name = feature.GetField(SCENARIO_FIELD)
+        if name is None or str(name).strip() == "":
+            raise ValueError(
+                f"feature {feature.GetFID()} of {vector_path} has no "
+                f"{SCENARIO_FIELD!r} value"
+            )
+        name = str(name)
+        if name in seen:
+            raise ValueError(f"scenario {name!r} appears more than once in {vector_path}")
+        seen.add(name)
+        x_min, x_max, y_min, y_max = feature.GetGeometryRef().GetEnvelope()
+        scenarios.append(Scenario(scenario_id, name, (x_min, y_min, x_max, y_max)))
+    if not scenarios:
+        raise ValueError(f"{vector_path} has no scenario polygons")
+    return scenarios, layer.GetSpatialRef().ExportToWkt()
+
+
+def _extract_tile(
+    bounds: tuple[float, float, float, float],
+    bounds_projection_wkt: str,
+    raster_path: str | Path,
+) -> np.ndarray:
+    """Read the block of band 1 of a raster that covers a bounding box.
+
+    Args:
+        bounds: (x_min, y_min, x_max, y_max) of the region to extract.
+        bounds_projection_wkt: WKT of the coordinate system of ``bounds``.
+        raster_path: raster to read from.
+
+    Returns:
+        The 2D array of pixels within ``bounds``, clipped to the raster.
+
+    """
+    raster_info = pygeoprocessing.get_raster_info(os.fspath(raster_path))
+    x_min, y_min, x_max, y_max = pygeoprocessing.transform_bounding_box(
+        list(bounds), bounds_projection_wkt, raster_info["projection_wkt"]
+    )
+    inv_gt = gdal.InvGeoTransform(raster_info["geotransform"])
+    # Upper-left and lower-right corners in pixel space. Round off float
+    # noise before floor(): a bound on a pixel edge can come out as
+    # 3.9999999999986 and would otherwise lose a whole row or column.
+    col_min, row_min = (
+        math.floor(round(v, 6)) for v in gdal.ApplyGeoTransform(inv_gt, x_min, y_max))
+    col_max, row_max = (
+        math.floor(round(v, 6)) for v in gdal.ApplyGeoTransform(inv_gt, x_max, y_min))
+
+    n_cols, n_rows = raster_info["raster_size"]
+    col_min, col_max = max(col_min, 0), min(col_max, n_cols)
+    row_min, row_max = max(row_min, 0), min(row_max, n_rows)
+    if col_max <= col_min or row_max <= row_min:
+        raise ValueError(f"scenario bounds {bounds} do not overlap {raster_path}")
+
+    raster = gdal.OpenEx(os.fspath(raster_path), gdal.OF_RASTER)
+    return raster.GetRasterBand(1).ReadAsArray(
+        xoff=col_min, yoff=row_min, win_xsize=col_max - col_min, win_ysize=row_max - row_min
+    )
+
+
+def _write_parcels_with_scenario_ids(
+    parcels_vector_path: str | Path,
+    scenario_name_to_id: dict[str, int],
+    target_vector_path: str | Path,
+) -> None:
+    """Copy the parcels that name a known scenario, adding its integer id.
+
+    Parcels whose scenario is not in ``scenario_name_to_id`` are left out,
+    with a warning.
+    """
+    parcels_vector = gdal.OpenEx(os.fspath(parcels_vector_path), gdal.OF_VECTOR)
+    parcels_layer = parcels_vector.GetLayer()
+
+    target_path = os.fspath(target_vector_path)
+    driver = ogr.GetDriverByName("GPKG")
+    if os.path.exists(target_path):
+        driver.DeleteDataSource(target_path)
+    target_vector = driver.CreateDataSource(target_path)
+    target_layer = target_vector.CreateLayer(
+        Path(target_vector_path).stem, parcels_layer.GetSpatialRef(), ogr.wkbUnknown
+    )
+    target_layer.CreateField(ogr.FieldDefn(SCENARIO_FIELD, ogr.OFTString))
+    target_layer.CreateField(ogr.FieldDefn(SCENARIO_ID_FIELD, ogr.OFTInteger))
+    target_defn = target_layer.GetLayerDefn()
+
+    unmatched = {}
+    n_parcels = 0
+    target_layer.StartTransaction()
+    for parcel in parcels_layer:
+        n_parcels += 1
+        name = parcel.GetField(SCENARIO_FIELD)
+        name = None if name is None else str(name)
+        if name not in scenario_name_to_id:
+            unmatched[name] = unmatched.get(name, 0) + 1
+            continue
+        feature = ogr.Feature(target_defn)
+        feature.SetGeometry(parcel.GetGeometryRef())
+        feature.SetField(SCENARIO_FIELD, name)
+        feature.SetField(SCENARIO_ID_FIELD, scenario_name_to_id[name])
+        target_layer.CreateFeature(feature)
+    target_layer.CommitTransaction()
+    target_layer = target_vector = None
+
+    if unmatched:
+        LOGGER.warning(
+            "%d of %d parcels name a scenario not in the scenarios vector and "
+            "are skipped: %s",
+            sum(unmatched.values()),
+            n_parcels,
+            ", ".join(f"{name!r} ({count})" for name, count in sorted(
+                unmatched.items(), key=lambda item: str(item[0]))),
+        )
+
+
+def _mask_datatype(max_id: int) -> int:
+    """Return the smallest unsigned GDAL type that holds ``max_id``."""
+    if max_id <= np.iinfo(np.uint8).max:
+        return gdal.GDT_Byte
+    if max_id <= np.iinfo(np.uint16).max:
+        return gdal.GDT_UInt16
+    return gdal.GDT_UInt32
+
+
+def _rasterize_parcels(
+    parcels_vector_path: str | Path,
+    base_raster_path: str | Path,
+    target_mask_path: str | Path,
+    datatype: int,
+) -> None:
+    """Burn parcel scenario ids onto a grid matching ``base_raster_path``."""
     pygeoprocessing.new_raster_from_base(
-        str(base_raster_path), str(target_mask_raster_path), gdal.GDT_Byte, [0]
+        os.fspath(base_raster_path),
+        os.fspath(target_mask_path),
+        datatype,
+        [MASK_NODATA],
+        fill_value_list=[MASK_NODATA],
+        raster_driver_creation_tuple=GTIFF_CREATION_OPTIONS,
     )
     pygeoprocessing.rasterize(
-        str(vector_path), str(target_mask_raster_path), burn_values=[1]
+        os.fspath(parcels_vector_path),
+        os.fspath(target_mask_path),
+        option_list=[f"ATTRIBUTE={SCENARIO_ID_FIELD}"],
     )
 
 
 def _wallpaper_raster(
-    base_raster_path, mask_raster_path, wallpaper_array_dict, target_raster_path
-):
-    """Wallpaper array to base via masked raster.
+    base_raster_path: str | Path,
+    mask_raster_path: str | Path,
+    scenarios: list[Scenario],
+    scenarios_wkt: str,
+    target_raster_path: str | Path,
+) -> None:
+    """Write a copy of band 1 of a raster with parcels filled from tiles.
 
     Args:
-        base_raster_path (pathlike): path to base raster that is used as the
-            non-mask raster.
-        mask_raster_path (pathlike): path to raster containing IDs where base should
-            be wallpapered with array of corresponding ID
-        wallpaper_array_dict (dict): dictionary of wallpaper arrays keyed by
-            ID in the mask raster.
-        target_raster_path (pathlike): path to desired target raster.
-
-    Returns:
-        None
+        base_raster_path: raster whose band 1 is copied to the target.
+        mask_raster_path: raster on the same grid as the base, holding the
+            scenario id to wallpaper at each pixel, or ``MASK_NODATA``.
+        scenarios: the scenarios, whose tiles are cut from the base raster
+            and matched to the mask by ``id``.
+        scenarios_wkt: WKT of the coordinate system of the scenario bounds.
+        target_raster_path: the raster to create.
 
     """
-    mask_raster = gdal.OpenEx(str(mask_raster_path), gdal.OF_RASTER)
-    mask_band = mask_raster.GetRasterBand(1)
+    tiles = {}
+    for scenario in scenarios:
+        LOGGER.info('extracting tile for scenario "%s"', scenario.name)
+        tiles[scenario.id] = _extract_tile(scenario.bounds, scenarios_wkt, base_raster_path)
 
-    base_info = pygeoprocessing.get_raster_info(str(base_raster_path))
+    base_info = pygeoprocessing.get_raster_info(os.fspath(base_raster_path))
     pygeoprocessing.new_raster_from_base(
-        str(base_raster_path),
-        str(target_raster_path),
+        os.fspath(base_raster_path),
+        os.fspath(target_raster_path),
         base_info["datatype"],
-        base_info["nodata"],
+        [base_info["nodata"][0]],
+        raster_driver_creation_tuple=GTIFF_CREATION_OPTIONS,
     )
+    base_raster = gdal.OpenEx(os.fspath(base_raster_path), gdal.OF_RASTER)
+    base_band = base_raster.GetRasterBand(1)
+    mask_raster = gdal.OpenEx(os.fspath(mask_raster_path), gdal.OF_RASTER)
+    mask_band = mask_raster.GetRasterBand(1)
+    # NUM_THREADS must also be an open option: creation options do not carry
+    # over when the file is reopened for writing.
     target_raster = gdal.OpenEx(
-        str(target_raster_path), gdal.OF_RASTER | gdal.GA_Update
+        os.fspath(target_raster_path),
+        gdal.OF_RASTER | gdal.GA_Update,
+        open_options=["NUM_THREADS=ALL_CPUS"],
     )
     target_band = target_raster.GetRasterBand(1)
+    if (color_table := base_band.GetColorTable()) is not None:
+        target_band.SetColorTable(color_table)
 
-    for offset_dict, base_array in pygeoprocessing.iterblocks(
-        (str(base_raster_path), 1)
+    # One pass, writing each block once: GeoTIFF compresses a block every time
+    # it is written, so rewriting blocks costs time and grows the file.
+    for offsets in pygeoprocessing.iterblocks(
+        (os.fspath(target_raster_path), 1), largest_block=WINDOW_PIXELS, offset_only=True
     ):
-        mask_array = mask_band.ReadAsArray(**offset_dict)
+        block = base_band.ReadAsArray(**offsets)
+        mask = mask_band.ReadAsArray(**offsets)
+        if mask.any():  # MASK_NODATA is 0, so any() means "has parcels"
+            _fill_block(block, mask, tiles, offsets["xoff"], offsets["yoff"])
+        target_band.WriteArray(block, xoff=offsets["xoff"], yoff=offsets["yoff"])
 
-        xoff = offset_dict["xoff"]
-        yoff = offset_dict["yoff"]
-
-        win_ysize = offset_dict["win_ysize"]
-        win_xsize = offset_dict["win_xsize"]
-
-        target_array = base_array.copy()
-        for wallpaper_name, wallpaper_dict in wallpaper_array_dict.items():
-            wallpaper_array = wallpaper_dict["array"]
-            wallpaper_id = wallpaper_dict["id"]
-
-            wallpaper_x = xoff % wallpaper_array.shape[1]
-            wallpaper_y = yoff % wallpaper_array.shape[0]
-
-            wallpaper_x_repeats = 1 + (
-                (wallpaper_x + win_xsize) // wallpaper_array.shape[1]
-            )
-            wallpaper_y_repeats = 1 + (
-                (wallpaper_y + win_ysize) // wallpaper_array.shape[0]
-            )
-            wallpaper_tiled = numpy.tile(
-                wallpaper_array, (wallpaper_y_repeats, wallpaper_x_repeats)
-            )[
-                wallpaper_y : wallpaper_y + win_ysize,
-                wallpaper_x : wallpaper_x + win_xsize,
-            ]
-
-            target_array = numpy.where(
-                mask_array == wallpaper_id, wallpaper_tiled, target_array
-            )
-
-        target_band.WriteArray(target_array, xoff=xoff, yoff=yoff)
+    target_band.FlushCache()
+    target_band = target_raster = None
 
 
-def execute(args: dict):
-    """Execute the wallpapering of the raster.
+def _fill_block(
+    block: np.ndarray,
+    mask: np.ndarray,
+    tiles: dict[int, np.ndarray],
+    xoff: int,
+    yoff: int,
+) -> None:
+    """Fill the masked pixels of ``block`` in place from the matching tiles.
 
-    Args:
-        args (dict): Dictionary containing the following args:
-            raster_path_list (list): Paths to base raster to tile over
-            scenarios_vector_path (pathlike): This vector defines the region in the
-                base raster that will act as the tile to wallpaper.
-            scenario_id_field (str): name of id field in the scenario polygon. Defaults to "id"
-            scenario_name_field (str): name of label field in the scenario polygon. Defaults to "scenario"
-            parcels_vector_path (pathlike): Polygons to tile the base raster over
-                with the scenario region.
-            parcels_scenario_name_field (str): Scenario indicator in the parcel
-                vector. Defaults to "scenario"
-            workspace_dir (pathlike): target directory. Defaults to "wallpaper_workspace"
-            suffix (str): suffix for output files. Defaults to "wallpaper"
-
+    The tile pattern is anchored at the raster's upper-left corner, so the
+    tile pixel for raster pixel (row, col) is (row % height, col % width).
     """
-
-    # Ensure args are valid, adding defaults where necessary
-    args["scenario_id_field"] = args.get("scenario_id_field", "id")
-    args["scenario_name_field"] = args.get("scenario_name_field", "scenario")
-    args["parcels_scenario_name_field"] = args.get(
-        "parcels_scenario_name_field", "scenario"
-    )
-    args["workspace_dir"] = args.get("workspace_dir", "wallpaper_workspace")
-    args["suffix"] = args.get("suffix", "wallpaper")
-
-    _makedirs(args["workspace_dir"])
-
-    scenario_vector_info = pygeoprocessing.get_vector_info(
-        str(args["scenarios_vector_path"])
-    )
-
-    parcel_scenario_id_field = "scenario_id"
-
-    for raster_path in args["raster_path_list"]:
-        LOGGER.info(f"processing base raster {raster_path}")
-        basename = os.path.splitext(os.path.basename(raster_path))[0]
-        churn_dir = os.path.join(args["workspace_dir"], f"churn")
-        _makedirs(churn_dir)
-
-        scenario_vector = gdal.OpenEx(
-            str(args["scenarios_vector_path"]), gdal.OF_VECTOR
-        )
-        scenario_layer = scenario_vector.GetLayer()
-
-        scenario_gdf = gpd.read_file(args["scenarios_vector_path"])
-        scenario_remap_dict = dict(
-            zip(
-                scenario_gdf[args["scenario_name_field"]],
-                scenario_gdf[args["scenario_id_field"]],
-            )
-        )
-
-        scenario_array_dict = {}
-        for scenario_feature in scenario_layer:
-            scenario_id = scenario_feature.GetField(args["scenario_id_field"])
-            scenario_name = scenario_feature.GetField(args["scenario_name_field"])
-            LOGGER.info(f'extracting scenario array for scenario "{scenario_name}"')
-            scenario_array = _extract_intersecting_array_from_raster(
-                scenario_feature, scenario_vector_info["projection_wkt"], raster_path
-            )
-            scenario_array_dict[scenario_name] = {
-                "id": scenario_id,
-                "array": scenario_array,
-            }
-
-        parcel_mask_temp_vector_path = os.path.join(
-            churn_dir, f"parcel_mask_{basename}.gpkg"
-        )
-        parcel_mask_raster_path = os.path.join(churn_dir, f"parcel_mask_{basename}.tif")
-
-        # Create a vector mask
-        parcel_gdf = gpd.read_file(args["parcels_vector_path"])
-        assert parcel_scenario_id_field not in parcel_gdf.columns, (
-            f"field {parcel_scenario_id_field} already exists in "
-            f"{args['parcels_vector_path']}"
-        )
-        parcel_gdf[parcel_scenario_id_field] = parcel_gdf[
-            args["parcels_scenario_name_field"]
-        ].map(scenario_remap_dict)
-
-        parcel_gdf.to_file(parcel_mask_temp_vector_path)
-
-        # Create a vector mask
-        LOGGER.info(
-            f"rasterizing parcels from: \n\t{args['parcels_vector_path']} ON "
-            f"\n\t{raster_path} TO \n\t{parcel_mask_raster_path}"
-        )
-        pygeoprocessing.new_raster_from_base(
-            str(raster_path), str(parcel_mask_raster_path), gdal.GDT_Byte, [0]
-        )
-        pygeoprocessing.rasterize(
-            str(parcel_mask_temp_vector_path),
-            str(parcel_mask_raster_path),
-            option_list=[f"ATTRIBUTE={parcel_scenario_id_field}"],
-        )
-
-        target_raster_path = os.path.join(
-            args["workspace_dir"], f"{basename}_{args['suffix']}.tif"
-        )
-        LOGGER.info(
-            f'wallpapering "{basename}" raster for ' f'scenario "{scenario_name}"'
-        )
-        _wallpaper_raster(
-            raster_path,
-            parcel_mask_raster_path,
-            scenario_array_dict,
-            target_raster_path,
-        )
-
-
-def main():
-    """Entry point."""
-    parser = argparse.ArgumentParser(
-        description="Tile a raster by another raster with a mask"
-    )
-    parser.add_argument(
-        "--raster_path_list",
-        nargs="+",
-        required=True,
-        help="Paths to base raster to tile over",
-    )
-    parser.add_argument(
-        "--scenarios_vector_path",
-        help=(
-            "This vector defines the region in the base raster that will act "
-            "as the tile to wallpaper."
-        ),
-    )
-    parser.add_argument(
-        "--scenario_id_field",
-        default="id",
-        help="name of id field in the scenario polygon",
-    )
-    parser.add_argument(
-        "--scenario_name_field",
-        default="scenario",
-        help="name of label field in the scenario polygon",
-    )
-    parser.add_argument(
-        "--parcels_vector_path",
-        help=("Polygons to tile the base raster over with the scenario region."),
-    )
-    parser.add_argument(
-        "--parcels_scenario_name_field",
-        default="scenario",
-        help=("Scenario indicator in the parcel vector."),
-    )
-    parser.add_argument(
-        "--workspace_dir", default="wallpaper_workspace", help="target directory"
-    )
-    parser.add_argument("--suffix", default="wallpaper", help="suffix for output files")
-    args = parser.parse_args()
-
-    execute(vars(args))
-
-
-if __name__ == "__main__":
-    main()
+    rows, cols = np.nonzero(mask)
+    ids = mask[rows, cols]
+    for scenario_id, tile in tiles.items():
+        selected = ids == scenario_id
+        if not selected.any():
+            continue
+        tile_rows, tile_cols = tile.shape
+        r, c = rows[selected], cols[selected]
+        block[r, c] = tile[(r + yoff) % tile_rows, (c + xoff) % tile_cols]

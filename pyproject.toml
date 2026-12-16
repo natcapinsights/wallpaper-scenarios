@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=64", "wheel", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "invest-wallpaper-scenarios"
+dynamic = ["version"]
+description = "InVEST plugin that builds scenario rasters by tiling ('wallpapering') a region of a raster into parcels"
+maintainers = [{ name = "Chris Nootenboom", email = "chris.nootenboom@natcapinsights.com" }]
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "natcap.invest>=3.21.0",
+    "pygeoprocessing>=2.4",
+    "gdal>=3.6",
+    "numpy>=1.24",
+    "jinja2",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools_scm]
+# Use default configuration. A warning is issued if this section is absent.
+
+[tool.setuptools.package-data]
+# The report template must ship with the package.
+invest_wallpaper_scenarios = ["templates/*.html"]
+
+[tool.natcap.invest]
+# Plugin API version; "v1" is the current and only version.
+api_version = "v1"
+
+# Importable package name. It MUST begin with "invest" and match the package
+# directory under src/.
+package_name = "invest_wallpaper_scenarios"
+
+# Installed from conda-forge into the plugin environment before the pip
+# dependencies above. Only conda-forge is supported.
+conda_dependencies = [
+  "python==3.14",
+  "gdal",
+  "pygeoprocessing",  # install from conda-forge rather than building wheel with pip
+  "natcap.invest>=3.21.0",  # install from conda-forge rather than building wheel with pip
+  "numpy",
+]

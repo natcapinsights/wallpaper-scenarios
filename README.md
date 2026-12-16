@@ -1,31 +1,65 @@
-Tiling Landcover Rasters for Scenarios
-======================================
+# invest-wallpaper-scenarios
 
-This repo contains a script ``wallpaper_raster.py`` that can be used to tile one part of a raster into another given vectors that specify the areas. It can be used at the command line as follows:
+An [InVEST](https://naturalcapitalproject.stanford.edu/software/invest) plugin that builds scenario rasters by tiling ("wallpapering") one region of a raster into parcels.
 
-```
-python wallpaper_raster.py --raster_path_list .\Test_Data\lulc --scenarios_vector_path .\Test_Data\Scenarios.shp --parcels_vector_path .\Test_Data\Test_Parcels.shp
-```
+Each **scenario** is a polygon marking a region of a raster, such as a patch of restored forest or a farm with a given crop rotation. Each **parcel** is a polygon that names a scenario. The model fills every parcel with its scenario's region, repeated like wallpaper. It does this for each raster you list, for example several land cover maps or a land cover map and the rasters derived from it.
 
-Command line arguments
-----------------------
+## Installation
 
- * ``--raster_path_list`` -- a list of at least one path to single band rasters on disk that will be used to wallpaper.
- * ``--scenarios_vector_path`` -- a path to a single layer vector containing any number of polygon features. These features are uniquely identified by a field name of ``"Scenario"`` which can be overridden with the command line argument of ``--scenario_id_field [alternatve field name]``. The features in this vector indicate a single region in each of the rasters given in ``raster_path_list`` which should be used to tile into parcels.
- * ``parcels_vector_path`` -- a path to a single layer vector containing polygon features that indicate where tiling should occur in a given raster. The values written into these regions are copied from the polygons indicated in the Scenarios vector.
-
-Output
-------
-
-Output will be generated in a folder in the current working directory called ``"wallpaper_workspace"`` this value can be overriden with the ``--workspace_dir`` command line argument. After a successful run, the directory will contain a set of GeoTiff files named ``{raster_base}_{scenario}.tif`` where ``raster_base`` is the base name of the raster processsed from the ``--raster_path_list`` argument and ``scenario`` is the value of the feature field in the vector given by ``--scenarios_vector_path``. These files will have the coverages indicated by the vector defined at ``parcels_vector_path_list``.
-
-Installation/Requirments
-------------------------
-
-Dependancies are specified in `requirements.txt`. Additionally you can use the `therealspring/inspring:latest` docker container to run this script as follows:
+In the InVEST Workbench, choose **Manage plugins**, then add this plugin from its git URL:
 
 ```
-docker run --rm -it -v %CD%:/usr/local/workspace therealspring/inspring:latest .\wallpaper_raster.py --raster_path_list .\Test_Data\lulc --scenarios_vector_path .\Test_Data\Scenarios.shp --parcels_vector_path .\Test_Data\Test_Parcels.shp
+https://github.com/natcap/wallpaper-scenarios.git
 ```
 
-If using a Docker container, note that file paths must be below and relative to the current working directory (``%CD%`` on windows and ```pwd``` on Linux).
+Or install it into a Python environment that has `natcap.invest` 3.21 or later:
+
+```
+pip install git+https://github.com/natcap/wallpaper-scenarios.git
+```
+
+Then run it from the command line:
+
+```
+invest run wallpaper_scenarios --datastack datastack.json --workspace my_workspace
+```
+
+## Inputs
+
+| Input | Description |
+| --- | --- |
+| Workspace | Folder where outputs are written. |
+| File suffix (optional) | Text appended to all output file names. |
+| Rasters table | A CSV with columns `name` and `raster_path`, one row per raster to wallpaper. `name` is used in the output file name and may contain only letters, numbers, `_` and `-`. Relative paths in `raster_path` are relative to the table. Only band 1 of each raster is used. |
+| Scenarios | A polygon vector with a `scenario` text field holding a unique name per polygon. The bounding box of each polygon is the region cut from every raster to make that scenario's tile. |
+| Parcels | A polygon vector with a `scenario` field naming the scenario to fill each parcel with. Parcels naming a scenario that is not in the scenarios vector are skipped, with a warning. |
+
+Example rasters table:
+
+```
+name,raster_path
+lulc_2020,rasters/lulc_2020.tif
+carbon,rasters/carbon_stock.tif
+```
+
+The scenarios and parcels may be in coordinate systems other than the rasters'; they are reprojected as needed. Field names are matched case-insensitively.
+
+## How tiles are placed
+
+The tile pattern is anchored at each raster's upper-left corner, not at each parcel. A raster pixel at (row, col) inside a parcel takes the tile pixel at (row mod tile height, col mod tile width). Parcels next to each other therefore continue one seamless pattern. If parcels overlap, the one later in the parcels vector wins.
+
+## Outputs
+
+| Output | Description |
+| --- | --- |
+| `[name]_wallpaper.tif` | One per row of the rasters table: the raster with each parcel filled from its scenario's tile. Keeps the input's data type, nodata value and color table. |
+| `intermediate_outputs/parcels_scenario_id.gpkg` | The parcels that matched a scenario, with that scenario's integer id (its position in the scenarios vector, from 1). |
+| `intermediate_outputs/parcel_mask_[name].tif` | The scenario id of the parcel at each pixel (0 outside parcels). Rasters on the same grid share one mask, named after the first of them. |
+| `wallpaper_scenarios_report.html` | When run from the Workbench, a report comparing each input raster with its wallpapered output. |
+
+## Development
+
+```
+pip install -e ".[test]"
+pytest tests
+```

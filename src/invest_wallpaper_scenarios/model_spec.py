@@ -1,0 +1,144 @@
+"""InVEST model specification for the Wallpaper Scenarios plugin."""
+
+from natcap.invest import gettext
+from natcap.invest import spec
+
+# Field naming the scenario in both the scenarios and the parcels vectors.
+SCENARIO_FIELD = "scenario"
+
+MODEL_SPEC = spec.ModelSpec(
+    model_id="wallpaper_scenarios",
+    model_title=gettext("Wallpaper Scenarios"),
+    module_name="invest_wallpaper_scenarios",
+    reporter="invest_wallpaper_scenarios.reporter",
+    # userguide="https://github.com/natcap/wallpaper-scenarios/blob/main/README.md",
+    about=gettext(
+        "Build scenario rasters by tiling ('wallpapering') a region of each "
+        "input raster into parcels. Each scenario polygon marks a region of "
+        "the raster to copy; each parcel is filled with its scenario's "
+        "region, repeated across the raster."
+    ),
+    input_field_order=[
+        ["workspace_dir", "results_suffix"],
+        ["rasters_table_path", "scenarios_vector_path", "parcels_vector_path"],
+    ],
+    # Scenario regions and parcels are usually in different places.
+    validate_spatial_overlap=False,
+    inputs=[
+        spec.WORKSPACE,
+        spec.SUFFIX,
+        spec.N_WORKERS,
+        spec.CSVInput(
+            id="rasters_table_path",
+            name=gettext("rasters table"),
+            about=gettext(
+                "A table of the rasters to wallpaper. Each raster is processed "
+                "independently and produces its own output."
+            ),
+            columns=[
+                spec.StringInput(
+                    id="name",
+                    about=gettext(
+                        "A unique name for this raster, used in its output file "
+                        "name. Letters, numbers, underscores and hyphens only."
+                    ),
+                    regexp="[a-zA-Z0-9_-]+",
+                ),
+                spec.SingleBandRasterInput(
+                    id="raster_path",
+                    about=gettext(
+                        "Path to a raster to wallpaper, e.g. a land use/land "
+                        "cover map. Only band 1 is used. Relative paths are "
+                        "relative to the table."
+                    ),
+                    data_type=float,
+                    units=None,
+                    projected=None,
+                ),
+            ],
+            index_col="name",
+        ),
+        spec.VectorInput(
+            id="scenarios_vector_path",
+            name=gettext("scenarios"),
+            about=gettext(
+                "Polygons, one per scenario. The bounding box of each polygon "
+                "marks the region of every raster that is used as that "
+                "scenario's tile."
+            ),
+            geometry_types={"POLYGON", "MULTIPOLYGON"},
+            fields=[
+                spec.StringInput(
+                    id=SCENARIO_FIELD,
+                    about=gettext(
+                        "Unique name of the scenario, matched against the "
+                        "scenario field of the parcels."
+                    ),
+                ),
+            ],
+            projected=None,
+        ),
+        spec.VectorInput(
+            id="parcels_vector_path",
+            name=gettext("parcels"),
+            about=gettext(
+                "Polygons to fill with a scenario's tile. Parcels naming a "
+                "scenario that is not in the scenarios vector are skipped."
+            ),
+            geometry_types={"POLYGON", "MULTIPOLYGON"},
+            fields=[
+                spec.StringInput(
+                    id=SCENARIO_FIELD,
+                    about=gettext("Name of the scenario to fill this parcel with."),
+                ),
+            ],
+            projected=None,
+        ),
+    ],
+    outputs=[
+        spec.SingleBandRasterOutput(
+            id="wallpaper_[NAME]",
+            path="[NAME]_wallpaper.tif",
+            about=gettext(
+                "The raster with the given name, with each parcel filled from "
+                "its scenario's tile."
+            ),
+            data_type=float,
+            units=None,
+        ),
+        spec.VectorOutput(
+            id="parcels_scenario_id",
+            path="intermediate_outputs/parcels_scenario_id.gpkg",
+            about=gettext(
+                "The parcels that match a scenario, with the integer id of "
+                "that scenario."
+            ),
+            geometry_types={"POLYGON", "MULTIPOLYGON"},
+            fields=[
+                spec.StringOutput(
+                    id=SCENARIO_FIELD,
+                    about=gettext("Name of the scenario."),
+                ),
+                spec.IntegerOutput(
+                    id="scenario_id",
+                    about=gettext(
+                        "Integer id of the scenario: its position in the "
+                        "scenarios vector, starting at 1."
+                    ),
+                ),
+            ],
+        ),
+        spec.SingleBandRasterOutput(
+            id="parcel_mask_[NAME]",
+            path="intermediate_outputs/parcel_mask_[NAME].tif",
+            about=gettext(
+                "Scenario id of the parcel at each pixel (0 where there is no "
+                "parcel), on the grid of the raster with the given name. "
+                "Rasters on the same grid share one mask."
+            ),
+            data_type=int,
+            units=None,
+        ),
+        spec.TASKGRAPH_CACHE,
+    ],
+)
