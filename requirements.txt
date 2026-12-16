@@ -1,3 +1,0 @@
-gdal
-pygeoprocessing>=2.0
-numpy
