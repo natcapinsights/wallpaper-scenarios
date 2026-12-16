@@ -12,7 +12,6 @@ MODEL_SPEC = spec.ModelSpec(
     module_name="invest_wallpaper_scenarios",
     reporter="invest_wallpaper_scenarios.reporter",
     # Required by ModelSpec; may be empty.
-    # userguide="https://github.com/natcap/wallpaper-scenarios/blob/main/README.md",
     userguide="",
     about=gettext(
         "Build scenario rasters by tiling ('wallpapering') a region of each "
