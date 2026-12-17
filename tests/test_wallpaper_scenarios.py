@@ -103,10 +103,14 @@ def table_args(args, tmp_path):
     return args
 
 
-def _expected(base):
-    """Wallpaper ``base`` by hand: tiles anchored at the raster's corner."""
+def _expected(base, scenario=None):
+    """Wallpaper ``base`` by hand: tiles anchored at the raster's corner.
+
+    Each parcel gets its own scenario, or ``scenario`` if given.
+    """
     expected = base.copy()
     for name, (col_min, row_min, col_max, row_max) in PARCEL_WINDOWS:
+        name = scenario or name
         t_col_min, t_row_min, t_col_max, t_row_max = SCENARIO_WINDOWS[name]
         tile = base[t_row_min:t_row_max, t_col_min:t_col_max]
         for row in range(row_min, row_max):
@@ -227,3 +231,67 @@ def test_extract_tile_outside_raster(args):
     (x0, y0), (x1, y1) = _xy(-50, -50), _xy(-40, -40)
     with pytest.raises(ValueError, match="do not overlap"):
         wallpaper_scenarios._extract_tile((x0, y1, x1, y0), wkt, raster_path)
+
+
+def test_validate_apply_all_ignores_parcel_field(args):
+    vector = ogr.Open(args["parcels_vector_path"], 1)
+    layer = vector.GetLayer()
+    layer.DeleteField(layer.GetLayerDefn().GetFieldIndex("scenario"))
+    vector = None
+    args["apply_all_scenarios"] = True
+    assert invest_wallpaper_scenarios.validate(args) == []
+
+
+@pytest.mark.parametrize("names, message", [
+    (["forest", "ag/pasture"], "cannot be used as a file name"),
+    (["forest", "Forest"], "differ only in case"),
+])
+def test_validate_apply_all_scenario_file_names(args, tmp_path, names, message):
+    path = tmp_path / "bad_names.gpkg"
+    _write_polygons(path, [(name, _pixel_box(0, 0, 5, 5)) for name in names])
+    args["scenarios_vector_path"] = str(path)
+    # Fine when parcels name their scenario; not when names become files.
+    assert invest_wallpaper_scenarios.validate(args) == []
+    args["apply_all_scenarios"] = True
+    warnings = invest_wallpaper_scenarios.validate(args)
+    assert [keys for keys, _ in warnings] == [["scenarios_vector_path"]]
+    assert message in warnings[0][1]
+
+
+def test_execute_apply_all_scenarios(table_args):
+    args = table_args
+    args["apply_all_scenarios"] = True
+    args["results_suffix"] = "v2"
+    registry = invest_wallpaper_scenarios.execute(args)
+    workspace = Path(args["workspace_dir"])
+
+    assert "wallpaper_[NAME]" not in registry
+    assert not (workspace / "lulc_wallpaper_v2.tif").exists()
+    for name in ["lulc", "cover"]:
+        base = gdal.Open(str(workspace.parent / f"{name}.tif")).ReadAsArray()
+        assert sorted(registry["scenario_[NAME]_[SCENARIO]"][name]) == ["ag", "forest"]
+        for scenario in SCENARIO_WINDOWS:
+            output_path = Path(registry["scenario_[NAME]_[SCENARIO]"][name][scenario])
+            assert output_path == workspace / f"{name}_scenarios" / f"{scenario}_v2.tif"
+            np.testing.assert_array_equal(
+                gdal.Open(str(output_path)).ReadAsArray(), _expected(base, scenario))
+
+    # One mask for both rasters, marking every parcel.
+    mask = gdal.Open(str(
+        workspace / "intermediate_outputs" / "parcel_mask_lulc_v2.tif")).ReadAsArray()
+    assert set(np.unique(mask)) == {0, 1}
+    assert not (workspace / "intermediate_outputs" / "parcel_mask_cover_v2.tif").exists()
+
+
+@pytest.mark.parametrize("apply_all", [False, True])
+def test_model_spec_execute_checks_outputs_and_reports(table_args, apply_all):
+    """InVEST's own wrapper: the outputs match the spec and the report renders."""
+    table_args["apply_all_scenarios"] = apply_all
+    invest_wallpaper_scenarios.MODEL_SPEC.execute(
+        table_args, check_outputs=True, generate_report=True)
+    reports = list(Path(table_args["workspace_dir"]).glob("*report*.html"))
+    assert len(reports) == 1
+    html = reports[0].read_text()
+    if apply_all:
+        assert "lulc_scenarios/forest.tif" in html
+        assert "cover_scenarios/forest.tif" in html

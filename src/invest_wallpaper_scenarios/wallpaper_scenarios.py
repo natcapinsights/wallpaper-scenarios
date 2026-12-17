@@ -1,22 +1,26 @@
 """Wallpaper Scenarios: tile a region of a raster into parcels.
 
-For each raster in the rasters table, a "tile" is cut from the raster under
-the bounding box of every scenario polygon. Each parcel polygon names a
-scenario; the pixels under it are filled with that scenario's tile, repeated
-across the whole raster and anchored at the raster's upper-left corner.
+For each raster (one, or each in the rasters table), a "tile" is cut from the
+raster under the bounding box of every scenario polygon. Each parcel polygon
+names a scenario; the pixels under it are filled with that scenario's tile,
+repeated across the whole raster and anchored at the raster's upper-left
+corner. Alternatively, every scenario is applied to all parcels in turn,
+making one raster per scenario.
 """
 
 from __future__ import annotations
 
 import logging
+import dataclasses
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pygeoprocessing
-from natcap.invest import validation
+from natcap.invest import spec, validation
 from osgeo import gdal, ogr
 
 from .model_spec import MODEL_SPEC, SCENARIO_FIELD
@@ -27,6 +31,10 @@ LOGGER = logging.getLogger(__name__)
 SCENARIO_ID_FIELD = "scenario_id"
 # Value in the parcel mask meaning "no parcel here". Scenario ids start at 1.
 MASK_NODATA = 0
+# Mask value for every parcel when each scenario is applied to all parcels.
+ALL_PARCELS_ID = 1
+# Characters that cannot appear in a file name on some operating system.
+UNSAFE_FILE_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 # Pixels read and written per window: several 256x256 GeoTIFF blocks, so the
 # blocks of one window compress in parallel.
 WINDOW_PIXELS = 2**22
@@ -67,17 +75,24 @@ def execute(args: dict) -> dict:
         args['scenarios_vector_path'] (str): polygons with a ``scenario``
             name field; each marks the region of every raster to use as that
             scenario's tile.
-        args['parcels_vector_path'] (str): polygons with a ``scenario``
-            field naming the scenario to fill each with.
+        args['parcels_vector_path'] (str): polygons to fill. Unless
+            ``apply_all_scenarios`` is true, each has a ``scenario`` field
+            naming the scenario to fill it with.
+        args['apply_all_scenarios'] (bool): optional. If true, ignore the
+            parcels' scenarios and instead make one raster per scenario,
+            with every parcel filled from that scenario's tile.
 
     Returns:
         The file registry: a dictionary of the output paths.
 
     """
     args, file_registry, task_graph = MODEL_SPEC.setup(args)
+    apply_all = bool(args["apply_all_scenarios"])
 
     rasters = rasters_to_wallpaper(args)
     scenarios, scenarios_wkt = _read_scenarios(Path(args["scenarios_vector_path"]))
+    if apply_all:
+        _check_scenario_file_names(scenarios)
     LOGGER.info(
         "%d rasters, %d scenarios: %s",
         len(rasters),
@@ -85,21 +100,35 @@ def execute(args: dict) -> dict:
         ", ".join(s.name for s in scenarios),
     )
 
-    parcels_task = task_graph.add_task(
-        func=_write_parcels_with_scenario_ids,
-        kwargs={
-            "parcels_vector_path": args["parcels_vector_path"],
-            "scenario_name_to_id": {s.name: s.id for s in scenarios},
-            "target_vector_path": file_registry["parcels_scenario_id"],
-        },
-        target_path_list=[file_registry["parcels_scenario_id"]],
-        task_name="assign scenario ids to parcels",
-    )
-
     # Task kwargs are str, not Path: taskgraph only recognizes str file paths
     # when deciding whether inputs changed since the last run.
+    if apply_all:
+        # Every parcel gets the same mask value; each scenario fills them all.
+        parcels_task = None
+        mask_kwargs = {
+            "parcels_vector_path": args["parcels_vector_path"],
+            "datatype": gdal.GDT_Byte,
+            "burn_value": ALL_PARCELS_ID,
+        }
+    else:
+        parcels_task = task_graph.add_task(
+            func=_write_parcels_with_scenario_ids,
+            kwargs={
+                "parcels_vector_path": args["parcels_vector_path"],
+                "scenario_name_to_id": {s.name: s.id for s in scenarios},
+                "target_vector_path": file_registry["parcels_scenario_id"],
+            },
+            target_path_list=[file_registry["parcels_scenario_id"]],
+            task_name="assign scenario ids to parcels",
+        )
+        mask_kwargs = {
+            "parcels_vector_path": file_registry["parcels_scenario_id"],
+            "datatype": _mask_datatype(len(scenarios)),
+        }
+
     # Rasters on the same grid share one parcel mask.
     mask_tasks_by_grid = {}
+    scenario_paths = {}
     for name, raster_path in rasters.items():
         info = pygeoprocessing.get_raster_info(raster_path)
         grid = (tuple(info["geotransform"]), tuple(info["raster_size"]), info["projection_wkt"])
@@ -110,35 +139,56 @@ def execute(args: dict) -> dict:
                 task_graph.add_task(
                     func=_rasterize_parcels,
                     kwargs={
-                        "parcels_vector_path": file_registry["parcels_scenario_id"],
+                        **mask_kwargs,
                         "base_raster_path": raster_path,
                         "target_mask_path": mask_path,
-                        "datatype": _mask_datatype(len(scenarios)),
                     },
                     target_path_list=[mask_path],
-                    dependent_task_list=[parcels_task],
+                    dependent_task_list=[parcels_task] if parcels_task else [],
                     task_name=f"rasterize parcels on the grid of {name}",
                 ),
             )
         mask_path, mask_task = mask_tasks_by_grid[grid]
 
-        target_path = file_registry["wallpaper_[NAME]", name]
-        task_graph.add_task(
-            func=_wallpaper_raster,
-            kwargs={
-                "base_raster_path": raster_path,
-                "mask_raster_path": mask_path,
-                "scenarios": scenarios,
-                "scenarios_wkt": scenarios_wkt,
-                "target_raster_path": target_path,
-            },
-            target_path_list=[target_path],
-            dependent_task_list=[mask_task],
-            task_name=f"wallpaper {name}",
-        )
+        if apply_all:
+            jobs = []
+            for scenario in scenarios:
+                target_path = file_registry["scenario_[NAME]_[SCENARIO]", name, scenario.name]
+                scenario_paths.setdefault(name, {})[scenario.name] = target_path
+                jobs.append((
+                    target_path,
+                    [dataclasses.replace(scenario, id=ALL_PARCELS_ID)],
+                    f"wallpaper {name} with scenario {scenario.name}",
+                ))
+        else:
+            jobs = [(
+                file_registry["wallpaper_[NAME]", name],
+                scenarios,
+                f"wallpaper {name}",
+            )]
+        for target_path, job_scenarios, task_name in jobs:
+            task_graph.add_task(
+                func=_wallpaper_raster,
+                kwargs={
+                    "base_raster_path": raster_path,
+                    "mask_raster_path": mask_path,
+                    "scenarios": job_scenarios,
+                    "scenarios_wkt": scenarios_wkt,
+                    "target_raster_path": target_path,
+                },
+                target_path_list=[target_path],
+                dependent_task_list=[mask_task],
+                task_name=task_name,
+            )
 
     task_graph.close()
     task_graph.join()
+
+    if apply_all:
+        # FileRegistry nests two-field patterns by the first field but keeps
+        # only the last second-field entry under it, so set the full mapping
+        # {raster name: {scenario name: path}} here.
+        file_registry.registry["scenario_[NAME]_[SCENARIO]"] = scenario_paths
     LOGGER.info("Done!")
     return file_registry.registry
 
@@ -163,15 +213,32 @@ def validate(args, limit_to=None):
     """Validate args against the model spec, and check scenario names."""
     warnings = validation.validate(args, MODEL_SPEC)
     invalid_keys = validation.get_invalid_keys(warnings)
-    if (
-        args.get("scenarios_vector_path")
-        and "scenarios_vector_path" not in invalid_keys
-        and limit_to in (None, "scenarios_vector_path")
-    ):
+    apply_all = MODEL_SPEC.get_input("apply_all_scenarios").preprocess(
+        args.get("apply_all_scenarios"))
+
+    def _check(key):
+        return (
+            args.get(key)
+            and key not in invalid_keys
+            and limit_to in (None, key)
+        )
+
+    if _check("scenarios_vector_path"):
         try:
-            _read_scenarios(Path(args["scenarios_vector_path"]))
+            scenarios, _ = _read_scenarios(Path(args["scenarios_vector_path"]))
+            if apply_all:
+                _check_scenario_file_names(scenarios)
         except ValueError as error:
             warnings.append((["scenarios_vector_path"], str(error)))
+
+    # The spec only checks unconditionally required fields, so check the
+    # parcels' scenario field here when it is needed.
+    if not apply_all and _check("parcels_vector_path"):
+        vector = gdal.OpenEx(os.fspath(args["parcels_vector_path"]), gdal.OF_VECTOR)
+        field_names = [defn.GetName() for defn in vector.GetLayer().schema]
+        vector = None
+        if message := spec.check_headers([SCENARIO_FIELD], field_names, "field"):
+            warnings.append((["parcels_vector_path"], message))
     return warnings
 
 
@@ -205,6 +272,32 @@ def _read_scenarios(vector_path: Path) -> tuple[list[Scenario], str]:
     if not scenarios:
         raise ValueError(f"{vector_path} has no scenario polygons")
     return scenarios, layer.GetSpatialRef().ExportToWkt()
+
+
+def _check_scenario_file_names(scenarios: list[Scenario]) -> None:
+    """Check that scenario names can be used as output file names.
+
+    Raises:
+        ValueError if a name has a character not allowed in file names,
+        starts or ends with a space or ends with a period, or differs from
+        another only in case (the same file on most Windows and macOS disks).
+
+    """
+    seen = {}
+    for scenario in scenarios:
+        name = scenario.name
+        if UNSAFE_FILE_NAME_CHARS.search(name) or name != name.strip() or name.endswith("."):
+            raise ValueError(
+                f"scenario {name!r} cannot be used as a file name: it must not "
+                'contain any of < > : " / \\ | ? *, start or end with a space, '
+                "or end with a period"
+            )
+        if (key := name.casefold()) in seen:
+            raise ValueError(
+                f"scenarios {seen[key]!r} and {name!r} differ only in case, so "
+                "their output files would clash"
+            )
+        seen[key] = name
 
 
 def _extract_tile(
@@ -316,8 +409,17 @@ def _rasterize_parcels(
     base_raster_path: str | Path,
     target_mask_path: str | Path,
     datatype: int,
+    burn_value: int | None = None,
 ) -> None:
-    """Burn parcel scenario ids onto a grid matching ``base_raster_path``."""
+    """Burn parcels onto a grid matching ``base_raster_path``.
+
+    Burns each parcel's scenario id field, or ``burn_value`` for every parcel
+    if given.
+    """
+    if burn_value is None:
+        rasterize_kwargs = {"option_list": [f"ATTRIBUTE={SCENARIO_ID_FIELD}"]}
+    else:
+        rasterize_kwargs = {"burn_values": [burn_value]}
     pygeoprocessing.new_raster_from_base(
         os.fspath(base_raster_path),
         os.fspath(target_mask_path),
@@ -329,7 +431,7 @@ def _rasterize_parcels(
     pygeoprocessing.rasterize(
         os.fspath(parcels_vector_path),
         os.fspath(target_mask_path),
-        option_list=[f"ATTRIBUTE={SCENARIO_ID_FIELD}"],
+        **rasterize_kwargs,
     )
 
 

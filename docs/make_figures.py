@@ -116,13 +116,19 @@ def _write_inputs(directory, lulc):
     write_polygons(directory / "parcels.gpkg", PARCELS)
 
 
-def _run_plugin(directory):
+def _run_plugin(directory, apply_all_scenarios=False):
+    """Run the plugin; return the output array, or {scenario: array}."""
     registry = invest_wallpaper_scenarios.execute({
-        "workspace_dir": str(directory / "workspace"),
+        "workspace_dir": str(directory / f"workspace_{apply_all_scenarios}"),
         "raster_path": str(directory / "lulc.tif"),
         "scenarios_vector_path": str(directory / "scenarios.gpkg"),
         "parcels_vector_path": str(directory / "parcels.gpkg"),
+        "apply_all_scenarios": apply_all_scenarios,
     })
+    if apply_all_scenarios:
+        return {
+            scenario: gdal.Open(path).ReadAsArray()
+            for scenario, path in registry["scenario_[NAME]_[SCENARIO]"]["lulc"].items()}
     return gdal.Open(registry["wallpaper_[NAME]"]["lulc"]).ReadAsArray()
 
 
@@ -142,17 +148,35 @@ def _label(ax, x, y, text, ha="center", color=TEXT, **kwargs):
                       edgecolor="none", alpha=0.9), **kwargs)
 
 
-def figure_how_it_works(lulc, result):
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.0), layout="constrained")
-
-    ax = axes[0]
-    _show_lulc(ax, lulc, "1. Scenarios vector: where to copy from")
+def _draw_scenarios(ax):
     for name, (c0, r0, c1, r1) in SCENARIOS.items():
         ax.add_patch(Rectangle((c0, r0), c1 - c0, r1 - r0, fill=False,
                                edgecolor=TEXT, linewidth=2))
         # Label below the box, kept inside the map.
         x, ha = (c0, "left") if c0 < 30 else ((c0 + c1) / 2, "center")
         _label(ax, x, r1 + 6, f"scenario = {name}", ha=ha)
+
+
+def _outline_parcels(ax, linewidth=1, linestyle=(0, (4, 3))):
+    for _, vertices in PARCELS:
+        ax.add_patch(Polygon(vertices, closed=True, fill=False,
+                             edgecolor=TEXT, linewidth=linewidth, linestyle=linestyle))
+
+
+def _class_legend(fig):
+    fig.legend(
+        handles=[Patch(facecolor=CLASS_COLORS[c], label=CLASS_NAMES[c])
+                 for c in (CROPLAND, FOREST, WATER)],
+        loc="outside lower center", ncol=3, frameon=False, fontsize=11,
+        labelcolor=TEXT)
+
+
+def figure_how_it_works(lulc, result):
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.0), layout="constrained")
+
+    ax = axes[0]
+    _show_lulc(ax, lulc, "1. Scenarios vector: where to copy from")
+    _draw_scenarios(ax)
 
     ax = axes[1]
     _show_lulc(ax, lulc, "2. Parcels vector: where to paste to")
@@ -166,17 +190,34 @@ def figure_how_it_works(lulc, result):
 
     ax = axes[2]
     _show_lulc(ax, result, "3. Output: each parcel filled with its scenario")
-    for _, vertices in PARCELS:
-        ax.add_patch(Polygon(vertices, closed=True, fill=False,
-                             edgecolor=TEXT, linewidth=1, linestyle=(0, (4, 3))))
+    _outline_parcels(ax)
 
-    fig.legend(
-        handles=[Patch(facecolor=CLASS_COLORS[c], label=CLASS_NAMES[c])
-                 for c in (CROPLAND, FOREST, WATER)],
-        loc="outside lower center", ncol=3, frameon=False, fontsize=11,
-        labelcolor=TEXT)
+    _class_legend(fig)
     fig.savefig(FIGURE_DIR / "how_it_works.png", dpi=150, facecolor="white",
                 bbox_inches="tight", pad_inches=0.15)
+    plt.close(fig)
+
+
+def figure_apply_all_scenarios(lulc, results):
+    """The same inputs with every scenario applied to all parcels."""
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.0), layout="constrained")
+
+    ax = axes[0]
+    _show_lulc(ax, lulc, "Inputs: scenarios and parcels")
+    _draw_scenarios(ax)
+    _outline_parcels(ax, linewidth=2, linestyle="solid")
+    _label(ax, 4, N_ROWS - 6, "parcels' scenario field is ignored", ha="left",
+           color=TEXT_SECONDARY)
+
+    for ax, (scenario, result) in zip(axes[1:], results.items()):
+        _show_lulc(ax, result, f"lulc_scenarios/{scenario}.tif")
+        _outline_parcels(ax)
+        _label(ax, 4, N_ROWS - 6, f"every parcel → {scenario}", ha="left",
+               color=TEXT_SECONDARY)
+
+    _class_legend(fig)
+    fig.savefig(FIGURE_DIR / "apply_all_scenarios.png", dpi=150,
+                facecolor="white", bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
@@ -273,7 +314,9 @@ def main():
         directory = Path(directory)
         _write_inputs(directory, lulc)
         result = _run_plugin(directory)
+        results = _run_plugin(directory, apply_all_scenarios=True)
     figure_how_it_works(lulc, result)
+    figure_apply_all_scenarios(lulc, results)
     figure_tile_placement()
     print(f"wrote figures to {FIGURE_DIR}")
 

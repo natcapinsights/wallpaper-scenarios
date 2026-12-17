@@ -22,7 +22,7 @@ MODEL_SPEC = spec.ModelSpec(
     input_field_order=[
         ["workspace_dir", "results_suffix"],
         ["raster_path", "use_rasters_table", "rasters_table_path"],
-        ["scenarios_vector_path", "parcels_vector_path"],
+        ["scenarios_vector_path", "parcels_vector_path", "apply_all_scenarios"],
     ],
     # Scenario regions and parcels are usually in different places.
     validate_spatial_overlap=False,
@@ -117,16 +117,32 @@ MODEL_SPEC = spec.ModelSpec(
             fields=[
                 spec.StringInput(
                     id=SCENARIO_FIELD,
-                    about=gettext("Name of the scenario to fill this parcel with."),
+                    about=gettext(
+                        "Name of the scenario to fill this parcel with. Not "
+                        "used when applying every scenario to all parcels."
+                    ),
+                    required="not apply_all_scenarios",
                 ),
             ],
             projected=None,
+        ),
+        spec.BooleanInput(
+            id="apply_all_scenarios",
+            name=gettext("apply every scenario to all parcels"),
+            about=gettext(
+                "Instead of filling each parcel with the scenario it names, "
+                "fill all parcels with each scenario in turn, making one "
+                "raster per scenario in a folder per input raster. Scenario "
+                "names are used as file names."
+            ),
+            required=False,
         ),
     ],
     outputs=[
         spec.SingleBandRasterOutput(
             id="wallpaper_[NAME]",
             path="[NAME]_wallpaper.tif",
+            created_if="not apply_all_scenarios",
             about=gettext(
                 "The raster with the given name (its file name, or its name in "
                 "the rasters table), with each parcel filled from its "
@@ -135,9 +151,21 @@ MODEL_SPEC = spec.ModelSpec(
             data_type=float,
             units=None,
         ),
+        spec.SingleBandRasterOutput(
+            id="scenario_[NAME]_[SCENARIO]",
+            path="[NAME]_scenarios/[SCENARIO].tif",
+            created_if="apply_all_scenarios",
+            about=gettext(
+                "The raster with the given name, with every parcel filled "
+                "from the given scenario's tile. One per scenario."
+            ),
+            data_type=float,
+            units=None,
+        ),
         spec.VectorOutput(
             id="parcels_scenario_id",
             path="intermediate_outputs/parcels_scenario_id.gpkg",
+            created_if="not apply_all_scenarios",
             about=gettext(
                 "The parcels that match a scenario, with the integer id of "
                 "that scenario."
@@ -162,7 +190,8 @@ MODEL_SPEC = spec.ModelSpec(
             path="intermediate_outputs/parcel_mask_[NAME].tif",
             about=gettext(
                 "Scenario id of the parcel at each pixel (0 where there is no "
-                "parcel), on the grid of the raster with the given name. "
+                "parcel), on the grid of the raster with the given name. When "
+                "applying every scenario to all parcels, 1 marks every parcel. "
                 "Rasters on the same grid share one mask."
             ),
             data_type=int,

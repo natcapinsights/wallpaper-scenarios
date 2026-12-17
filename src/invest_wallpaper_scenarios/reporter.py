@@ -1,9 +1,11 @@
 """HTML report for the Wallpaper Scenarios plugin."""
 
 import logging
+import os
 import time
 
 import jinja2
+import pandas
 import pygeoprocessing
 from natcap.invest import __version__
 from natcap.invest.reports import jinja_env, raster_utils, report_constants
@@ -19,6 +21,29 @@ def _datatype(raster_path: str) -> RasterDatatype:
     if numpy_type().dtype.kind in "iu":
         return RasterDatatype.nominal
     return RasterDatatype.continuous
+
+
+def _output_stats(file_registry: dict, workspace_dir: str) -> pandas.DataFrame:
+    """Stats of the output rasters, one row per raster.
+
+    ``raster_workspace_summary`` names rows by file name alone, but scenario
+    rasters of different input rasters share names (``lulc_scenarios/forest.tif``
+    and ``cover_scenarios/forest.tif``). Summarize each folder separately and
+    name rows by their path in the workspace.
+    """
+    tables = []
+    for key, value in file_registry.items():
+        groups = value.values() if key == "scenario_[NAME]_[SCENARIO]" else [value]
+        for group in groups:
+            table = raster_utils.raster_workspace_summary({key: group})
+            if table.empty:
+                continue
+            paths = group.values() if isinstance(group, dict) else [group]
+            relpaths = {
+                os.path.basename(path): os.path.relpath(path, workspace_dir)
+                for path in paths}
+            tables.append(table.rename(index=lambda f: relpaths.get(f, f)))
+    return pandas.concat(tables) if tables else pandas.DataFrame()
 
 
 def report(
@@ -44,21 +69,31 @@ def report(
     from .wallpaper_scenarios import rasters_to_wallpaper
 
     rasters = rasters_to_wallpaper(args_dict)
+    apply_all = model_spec.get_input("apply_all_scenarios").preprocess(
+        args_dict.get("apply_all_scenarios"))
     input_spec = model_spec.get_input("raster_path")
-    output_spec = model_spec.get_output("wallpaper_[NAME]")
 
     sections = []
     for name, input_path in rasters.items():
-        output_path = file_registry["wallpaper_[NAME]"][name]
         datatype = _datatype(input_path)
         plot_configs = [
             RasterPlotConfig(
                 raster_path=input_path, datatype=datatype, spec=input_spec,
-                title=f"{name} (input)"),
-            RasterPlotConfig(
-                raster_path=output_path, datatype=datatype, spec=output_spec,
-                title=f"{name} (wallpapered)"),
+                title="input"),
         ]
+        if apply_all:
+            output_spec = model_spec.get_output("scenario_[NAME]_[SCENARIO]")
+            for scenario, output_path in file_registry[
+                    "scenario_[NAME]_[SCENARIO]"][name].items():
+                plot_configs.append(RasterPlotConfig(
+                    raster_path=output_path, datatype=datatype,
+                    spec=output_spec, title=scenario))
+        else:
+            plot_configs.append(RasterPlotConfig(
+                raster_path=file_registry["wallpaper_[NAME]"][name],
+                datatype=datatype,
+                spec=model_spec.get_output("wallpaper_[NAME]"),
+                title="wallpapered"))
         sections.append({
             "header": f"Raster: {name}",
             "img_src": raster_utils.plot_and_base64_encode_rasters(plot_configs),
@@ -67,8 +102,8 @@ def report(
 
     input_raster_stats_table = raster_utils.raster_inputs_summary(
         args_dict, model_spec).to_html(na_rep="")
-    output_raster_stats_table = raster_utils.raster_workspace_summary(
-        file_registry).to_html(na_rep="")
+    output_raster_stats_table = _output_stats(
+        file_registry, args_dict["workspace_dir"]).to_html(na_rep="")
 
     env = jinja2.Environment(
         loader=jinja2.PackageLoader("invest_wallpaper_scenarios", "templates"),
