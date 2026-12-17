@@ -3,24 +3,18 @@
 import logging
 import os
 import time
+from pathlib import Path
 
 import jinja2
 import pandas
 import pygeoprocessing
 from natcap.invest import __version__
 from natcap.invest.reports import jinja_env, raster_utils, report_constants
-from natcap.invest.reports.raster_utils import RasterDatatype, RasterPlotConfig
 from natcap.invest.spec import ModelSpec
 
+from . import report_maps
+
 LOGGER = logging.getLogger(__name__)
-
-
-def _datatype(raster_path: str) -> RasterDatatype:
-    """Plot integer rasters (e.g. land cover) as categories, others as numbers."""
-    numpy_type = pygeoprocessing.get_raster_info(raster_path)["numpy_type"]
-    if numpy_type().dtype.kind in "iu":
-        return RasterDatatype.nominal
-    return RasterDatatype.continuous
 
 
 def _output_stats(file_registry: dict, workspace_dir: str) -> pandas.DataFrame:
@@ -46,6 +40,75 @@ def _output_stats(file_registry: dict, workspace_dir: str) -> pandas.DataFrame:
     return pandas.concat(tables) if tables else pandas.DataFrame()
 
 
+def _raster_section(name, input_path, outputs, args, model_spec, apply_all):
+    """The figures for one input raster.
+
+    Args:
+        name: the raster's name in the outputs.
+        input_path: the input raster.
+        outputs: (title, path) of each output made from it.
+        args: the model's arguments.
+        model_spec: the model's ``MODEL_SPEC``.
+        apply_all: whether every scenario was applied to all parcels.
+    """
+    # Imported here: the model spec imports this module while it is being
+    # built, so a top-level import of the model module would be circular.
+    from .model_spec import SCENARIO_FIELD
+    from .wallpaper_scenarios import _extract_tile, _read_scenarios
+
+    input_preview = report_maps.read_preview(input_path)
+    output_previews = [(title, report_maps.read_preview(path)) for title, path in outputs]
+    # One color mapping for the input and all its outputs.
+    style = report_maps.raster_style(
+        input_path, [input_preview] + [preview for _, preview in output_previews])
+
+    scenarios, scenarios_wkt = _read_scenarios(Path(args["scenarios_vector_path"]))
+    parcels = report_maps.read_parcels(
+        args["parcels_vector_path"], input_preview.projection_wkt,
+        None if apply_all else SCENARIO_FIELD)
+    tiles = {s.name: _extract_tile(s.bounds, scenarios_wkt, input_path) for s in scenarios}
+    nodata = pygeoprocessing.get_raster_info(input_path)["nodata"][0]
+
+    input_about = model_spec.get_input("raster_path").about
+    output_about = model_spec.get_output(
+        "scenario_[NAME]_[SCENARIO]" if apply_all else "wallpaper_[NAME]").about
+    figures = [
+        {
+            "title": f"{name}: scenarios and parcels",
+            "img_src": report_maps.plot_inputs(
+                input_path, input_preview, style, scenarios, scenarios_wkt,
+                parcels, label_parcels=not apply_all),
+            "caption": [
+                "Scenarios:Each box is a scenario's tile: the region of the "
+                "raster, under the bounding box of its scenario polygon, that "
+                "is copied into parcels.",
+                "Parcels:" + (
+                    "The polygons filled with every scenario in turn."
+                    if apply_all else
+                    "The polygons to fill, each labeled with the scenario it "
+                    "is filled with (when there are few enough to label)."),
+            ],
+        },
+        {
+            "title": f"{name}: scenario tiles",
+            "img_src": report_maps.plot_tiles(tiles, nodata, style),
+            "caption": [
+                "Scenario tiles:Each scenario's tile, enlarged. Parcels are "
+                "filled with copies of it laid edge to edge from the raster's "
+                "upper-left corner."],
+        },
+        {
+            "title": f"{name}: results",
+            "img_src": report_maps.plot_results(
+                [("input", input_preview)] + output_previews, style, parcels),
+            "caption": [f"input:{input_about}"] + [
+                f"{title}:{output_about}" for title, _ in output_previews] + [
+                "Dashed lines:The parcels."],
+        },
+    ]
+    return {"header": f"Raster: {name}", "figures": figures}
+
+
 def report(
     file_registry: dict,
     args_dict: dict,
@@ -64,41 +127,21 @@ def report(
     Returns:
         ``None``
     """
-    # Imported here: the model spec imports this module while it is being
-    # built, so a top-level import of the model module would be circular.
+    # Imported here: see _raster_section.
     from .wallpaper_scenarios import rasters_to_wallpaper
 
     rasters = rasters_to_wallpaper(args_dict)
     apply_all = model_spec.get_input("apply_all_scenarios").preprocess(
         args_dict.get("apply_all_scenarios"))
-    input_spec = model_spec.get_input("raster_path")
 
     sections = []
     for name, input_path in rasters.items():
-        datatype = _datatype(input_path)
-        plot_configs = [
-            RasterPlotConfig(
-                raster_path=input_path, datatype=datatype, spec=input_spec,
-                title="input"),
-        ]
         if apply_all:
-            output_spec = model_spec.get_output("scenario_[NAME]_[SCENARIO]")
-            for scenario, output_path in file_registry[
-                    "scenario_[NAME]_[SCENARIO]"][name].items():
-                plot_configs.append(RasterPlotConfig(
-                    raster_path=output_path, datatype=datatype,
-                    spec=output_spec, title=scenario))
+            outputs = list(file_registry["scenario_[NAME]_[SCENARIO]"][name].items())
         else:
-            plot_configs.append(RasterPlotConfig(
-                raster_path=file_registry["wallpaper_[NAME]"][name],
-                datatype=datatype,
-                spec=model_spec.get_output("wallpaper_[NAME]"),
-                title="wallpapered"))
-        sections.append({
-            "header": f"Raster: {name}",
-            "img_src": raster_utils.plot_and_base64_encode_rasters(plot_configs),
-            "img_caption": raster_utils.caption_raster_list(plot_configs),
-        })
+            outputs = [("wallpapered", file_registry["wallpaper_[NAME]"][name])]
+        sections.append(_raster_section(
+            name, input_path, outputs, args_dict, model_spec, apply_all))
 
     input_raster_stats_table = raster_utils.raster_inputs_summary(
         args_dict, model_spec).to_html(na_rep="")

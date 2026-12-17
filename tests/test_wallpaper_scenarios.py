@@ -295,3 +295,36 @@ def test_model_spec_execute_checks_outputs_and_reports(table_args, apply_all):
     if apply_all:
         assert "lulc_scenarios/forest.tif" in html
         assert "cover_scenarios/forest.tif" in html
+
+
+def test_report_colors_use_color_table(tmp_path):
+    from invest_wallpaper_scenarios import report_maps
+
+    array = np.array([[1, 2], [3, 255]], dtype=np.uint8)
+    _write_raster(tmp_path / "ct.tif", array, gdal.GDT_Byte, nodata=255)
+    raster = gdal.Open(str(tmp_path / "ct.tif"), gdal.GA_Update)
+    band = raster.GetRasterBand(1)
+    color_table = gdal.ColorTable()
+    color_table.SetColorEntry(1, (255, 0, 0, 255))
+    color_table.SetColorEntry(2, (0, 0, 255, 255))
+    band.SetColorTable(color_table)
+    band.SetCategoryNames(["", "Crop", "Forest"])
+    raster = band = None
+
+    path = str(tmp_path / "ct.tif")
+    style = report_maps.raster_style(path, [report_maps.read_preview(path)])
+    # Nodata is left out; values in the table keep its colors and names.
+    assert list(style.classes) == [1, 2, 3]
+    assert style.classes[1] == ((1.0, 0.0, 0.0, 1.0), "1 Crop")
+    assert style.classes[2] == ((0.0, 0.0, 1.0, 1.0), "2 Forest")
+    assert style.classes[3][1] == "3"  # outside the table: a fallback color
+
+
+def test_report_colors_without_color_table(args):
+    from invest_wallpaper_scenarios import report_maps
+
+    # 99 distinct integers and no color table: too many classes, so continuous.
+    path = args["raster_path"]
+    style = report_maps.raster_style(path, [report_maps.read_preview(path)])
+    assert not style.is_classes
+    assert (style.vmin, style.vmax) == (1, 99)

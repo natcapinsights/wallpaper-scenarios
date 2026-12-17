@@ -12,13 +12,14 @@
   {% from invest_reports_env.get_template('metadata.html') import list_metadata %}
 
   {% for section in sections %}
-    {{ accordion_section(
-      section.header,
-      content_grid([
-        (raster_plot_img(section.img_src, section.header), 100),
-        (caption(section.img_caption, definition_list=True), 100)
-      ])
-    )}}
+    {% set items = [] %}
+    {% for figure in section.figures %}
+      {% set heading %}<h3>{{ figure.title }}</h3>{% endset %}
+      {% set _ = items.append((heading, 100)) %}
+      {% set _ = items.append((raster_plot_img(figure.img_src, figure.title), 100)) %}
+      {% set _ = items.append((caption(figure.caption, definition_list=True), 100)) %}
+    {% endfor %}
+    {{ accordion_section(section.header, content_grid(items)) }}
   {% endfor %}
 
   {{ accordion_section(

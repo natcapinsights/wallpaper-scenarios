@@ -96,7 +96,7 @@ For a seamless repeat, draw the scenario box so that the pattern inside it tiles
 | `[name]_scenarios/[scenario].tif` | Only when applying every scenario to all parcels. One folder per raster (`[name]` as above), holding one raster per scenario with every parcel filled from that scenario's tile. |
 | `intermediate_outputs/parcels_scenario_id.gpkg` | Unless applying every scenario to all parcels. The parcels that matched a scenario, with that scenario's integer id (its position in the scenarios vector, from 1). |
 | `intermediate_outputs/parcel_mask_[name].tif` | The scenario id of the parcel at each pixel (0 outside parcels), or 1 for every parcel when applying every scenario to all parcels. Rasters on the same grid share one mask, named after the first of them. |
-| `wallpaper_scenarios_report.html` | When run from the Workbench, a report comparing each input raster with its wallpapered output (or outputs, one per scenario). |
+| `wallpaper_scenarios_report.html` | When run from the Workbench, a report with, for each raster: maps of the scenario tile boxes and the parcels over the input raster, an enlarged view of each scenario's tile, and the input next to its wallpapered output (or outputs, one per scenario). Integer rasters are drawn in their color table's colors, with category names in the legend if the raster has them. |
 
 ## Development
 
