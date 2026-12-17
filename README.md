@@ -10,15 +10,15 @@ Each **scenario** is a polygon marking a region of a raster to use as a wallpape
 
 The model takes two polygon vectors; both use a `scenario` field in different roles:
 
-1. **Scenarios (where to copy from):** Each polygon outlines an example of a source tile you want to create a wallpaper from: here, a field with tree rows (`agroforestry`) and a pond ringed by trees (`wetland`). The pixels inside its rectangular bounding box become that scenario's *tile*. There is one polygon per scenario, and its `scenario` value is the scenario's name.
-2. **Parcels (where to paste to):** Each polygon is an area to convert, and its `scenario` value says which scenario to convert it to. Parcels can be any shape, and many parcels can use the same scenario.
+1. **Scenarios (where to copy from):** Each polygon outlines a source tile from which to create a wallpaper: here, a field with tree rows (`agroforestry`) and a pond ringed by trees (`wetland`). The pixels inside its rectangular bounding box become that scenario's *tile*. There is one polygon per scenario, named according to the `scenario` field.
+2. **Parcels (where to paste to):** Each polygon delineates an area to convert, and its `scenario` value identifies which scenario to convert it to. Parcels can be any shape and many parcels can use the same scenario.
 3. **Output:** Each parcel is filled with its scenario's tile, repeated. Everything outside the parcels, including the scenario regions themselves, is unchanged.
 
-By default the model wallpapers one raster. To wallpaper several at once, such as a land cover map and a carbon map that should stay consistent with each other, list them in a rasters table instead. The same scenarios and parcels are then applied to every raster.
+By default the model wallpapers one raster. To wallpaper several at once, such as a land cover map and a carbon map that should stay consistent with each other, list them in a rasters table instead. The same scenario and parcel polygons are applied to every raster.
 
 ### Applying every scenario to all parcels
 
-To compare scenarios across the same parcels, check **Apply every scenario to all parcels**. The parcels' `scenario` field is then ignored (it doesn't need to exist), and the model makes one raster per scenario, with *every* parcel filled from that scenario's tile. With the example above, you'd get one raster with all three parcels converted to agroforestry and another with all three converted to wetland:
+To compare different scenarios across the same parcels, check **Apply every scenario to all parcels**. The parcels' `scenario` field is then ignored (it doesn't need to exist), and the model makes one raster per scenario, with *every* parcel filled from that scenario's tile. With the example above, you'd get one raster with all three parcels converted to agroforestry and another with all three converted to wetland:
 
 ![Three maps of the same landscape. 1: the agroforestry and wetland scenario boxes and the three parcel outlines, with a note that the parcels' scenario field is ignored. 2: lulc_scenarios/agroforestry.tif, with all three parcels filled with repeating tree rows. 3: lulc_scenarios/wetland.tif, with all three parcels filled with a grid of tree-ringed ponds.](docs/figures/apply_all_scenarios.png)
 
