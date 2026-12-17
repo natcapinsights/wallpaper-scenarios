@@ -36,13 +36,13 @@ Each input raster gets its own folder, so with a rasters table you get `lulc_202
 In the InVEST Workbench, choose **Manage plugins**, then add this plugin from its git URL:
 
 ```text
-https://github.com/natcap/wallpaper-scenarios.git
+https://github.com/natcapinsights/wallpaper-scenarios.git
 ```
 
 Or install it into a Python environment that has `natcap.invest` 3.21 or later:
 
 ```shell
-pip install git+https://github.com/natcap/wallpaper-scenarios.git
+pip install git+https://github.com/natcapinsights/wallpaper-scenarios.git
 ```
 
 Then run it from the command line:
