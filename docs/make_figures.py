@@ -94,7 +94,6 @@ def _write_inputs(directory, lulc):
     raster.GetRasterBand(1).SetNoDataValue(0)
     raster.GetRasterBand(1).WriteArray(lulc)
     raster = None
-    (directory / "rasters.csv").write_text("name,raster_path\nlulc,lulc.tif\n")
 
     def write_polygons(path, features):
         vector = ogr.GetDriverByName("GPKG").CreateDataSource(str(path))
@@ -120,7 +119,7 @@ def _write_inputs(directory, lulc):
 def _run_plugin(directory):
     registry = invest_wallpaper_scenarios.execute({
         "workspace_dir": str(directory / "workspace"),
-        "rasters_table_path": str(directory / "rasters.csv"),
+        "raster_path": str(directory / "lulc.tif"),
         "scenarios_vector_path": str(directory / "scenarios.gpkg"),
         "parcels_vector_path": str(directory / "parcels.gpkg"),
     })

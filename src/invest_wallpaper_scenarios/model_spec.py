@@ -21,7 +21,8 @@ MODEL_SPEC = spec.ModelSpec(
     ),
     input_field_order=[
         ["workspace_dir", "results_suffix"],
-        ["rasters_table_path", "scenarios_vector_path", "parcels_vector_path"],
+        ["raster_path", "use_rasters_table", "rasters_table_path"],
+        ["scenarios_vector_path", "parcels_vector_path"],
     ],
     # Scenario regions and parcels are usually in different places.
     validate_spatial_overlap=False,
@@ -29,13 +30,39 @@ MODEL_SPEC = spec.ModelSpec(
         spec.WORKSPACE,
         spec.SUFFIX,
         spec.N_WORKERS,
+        spec.SingleBandRasterInput(
+            id="raster_path",
+            name=gettext("raster"),
+            about=gettext(
+                "The raster to wallpaper, e.g. a land use/land cover map. Only "
+                "band 1 is used. The output is named after this file. Required "
+                "unless a rasters table is used instead."
+            ),
+            data_type=float,
+            units=None,
+            projected=None,
+            required="not use_rasters_table",
+            allowed="not use_rasters_table",
+        ),
+        spec.BooleanInput(
+            id="use_rasters_table",
+            name=gettext("use a rasters table"),
+            about=gettext(
+                "Wallpaper several rasters at once, listed in a table, instead "
+                "of a single raster."
+            ),
+            required=False,
+        ),
         spec.CSVInput(
             id="rasters_table_path",
             name=gettext("rasters table"),
             about=gettext(
                 "A table of the rasters to wallpaper. Each raster is processed "
-                "independently and produces its own output."
+                "independently and produces its own output. Required if using "
+                "a rasters table."
             ),
+            required="use_rasters_table",
+            allowed="use_rasters_table",
             columns=[
                 spec.StringInput(
                     id="name",
@@ -101,8 +128,9 @@ MODEL_SPEC = spec.ModelSpec(
             id="wallpaper_[NAME]",
             path="[NAME]_wallpaper.tif",
             about=gettext(
-                "The raster with the given name, with each parcel filled from "
-                "its scenario's tile."
+                "The raster with the given name (its file name, or its name in "
+                "the rasters table), with each parcel filled from its "
+                "scenario's tile."
             ),
             data_type=float,
             units=None,

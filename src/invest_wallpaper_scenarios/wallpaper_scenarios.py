@@ -57,8 +57,13 @@ def execute(args: dict) -> dict:
         args['workspace_dir'] (str): output directory.
         args['results_suffix'] (str): optional suffix for output file names.
         args['n_workers'] (int): optional taskgraph n_workers.
+        args['raster_path'] (str): the raster to wallpaper. Required unless
+            ``use_rasters_table`` is true. The output is named after it.
+        args['use_rasters_table'] (bool): optional. If true, wallpaper the
+            rasters listed in ``rasters_table_path`` instead.
         args['rasters_table_path'] (str): CSV with columns ``name`` and
-            ``raster_path`` listing the rasters to wallpaper.
+            ``raster_path`` listing the rasters to wallpaper. Required if
+            ``use_rasters_table`` is true.
         args['scenarios_vector_path'] (str): polygons with a ``scenario``
             name field; each marks the region of every raster to use as that
             scenario's tile.
@@ -71,9 +76,7 @@ def execute(args: dict) -> dict:
     """
     args, file_registry, task_graph = MODEL_SPEC.setup(args)
 
-    rasters = MODEL_SPEC.get_input("rasters_table_path").get_validated_dataframe(
-        args["rasters_table_path"]
-    )["raster_path"]
+    rasters = rasters_to_wallpaper(args)
     scenarios, scenarios_wkt = _read_scenarios(Path(args["scenarios_vector_path"]))
     LOGGER.info(
         "%d rasters, %d scenarios: %s",
@@ -138,6 +141,21 @@ def execute(args: dict) -> dict:
     task_graph.join()
     LOGGER.info("Done!")
     return file_registry.registry
+
+
+def rasters_to_wallpaper(args: dict) -> dict[str, str]:
+    """Map each raster's output name to its path, from either input mode.
+
+    With ``use_rasters_table``, the names and paths come from the rasters
+    table. Otherwise there is one raster, named after its file.
+    """
+    use_table = MODEL_SPEC.get_input("use_rasters_table").preprocess(
+        args.get("use_rasters_table"))
+    if use_table:
+        table = MODEL_SPEC.get_input("rasters_table_path").get_validated_dataframe(
+            args["rasters_table_path"])
+        return table["raster_path"].to_dict()
+    return {Path(args["raster_path"]).stem: args["raster_path"]}
 
 
 @validation.invest_validator

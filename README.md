@@ -14,7 +14,7 @@ The model takes two polygon vectors, and both use a `scenario` field, in differe
 2. **Parcels: where to paste to.** Each polygon is an area to convert, and its `scenario` value says which scenario to convert it to. Parcels can be any shape, and many parcels can use the same scenario.
 3. **Output.** Each parcel is filled with its scenario's tile, repeated. Everything outside the parcels, including the scenario regions themselves, is unchanged.
 
-The same scenarios and parcels are applied to every raster in the rasters table. For example, wallpaper a land cover map and a carbon map together, and they stay consistent with each other.
+By default the model wallpapers one raster. To wallpaper several at once, such as a land cover map and a carbon map that should stay consistent with each other, list them in a rasters table instead. The same scenarios and parcels are then applied to every raster.
 
 ## Installation
 
@@ -42,7 +42,9 @@ invest run wallpaper_scenarios --datastack datastack.json --workspace my_workspa
 | --- | --- |
 | Workspace | Folder where outputs are written. |
 | File suffix (optional) | Text appended to all output file names. |
-| Rasters table | A CSV with columns `name` and `raster_path`, one row per raster to wallpaper. `name` is used in the output file name and may contain only letters, numbers, `_` and `-`. Relative paths in `raster_path` are relative to the table. Only band 1 of each raster is used. |
+| Raster | The raster to wallpaper, e.g. a land cover map. Only band 1 is used. The output is named after this file. |
+| Use a rasters table (optional) | Check this to wallpaper several rasters, listed in a rasters table, instead of a single raster. |
+| Rasters table (only if using a rasters table) | A CSV with columns `name` and `raster_path`, one row per raster to wallpaper. `name` is used in the output file name and may contain only letters, numbers, `_` and `-`. Relative paths in `raster_path` are relative to the table. Only band 1 of each raster is used. |
 | Scenarios | A polygon vector with a `scenario` text field holding a unique name per polygon. The bounding box of each polygon is the region cut from every raster to make that scenario's tile. |
 | Parcels | A polygon vector with a `scenario` field naming the scenario to fill each parcel with. Parcels naming a scenario that is not in the scenarios vector are skipped, with a warning. |
 
@@ -74,7 +76,7 @@ For a seamless repeat, draw the scenario box so that the pattern inside it tiles
 
 | Output | Description |
 | --- | --- |
-| `[name]_wallpaper.tif` | One per row of the rasters table: the raster with each parcel filled from its scenario's tile. Keeps the input's data type, nodata value and color table. |
+| `[name]_wallpaper.tif` | One per raster, where `[name]` is the raster's file name without extension (single raster) or its `name` in the rasters table: the raster with each parcel filled from its scenario's tile. Keeps the input's data type, nodata value and color table. |
 | `intermediate_outputs/parcels_scenario_id.gpkg` | The parcels that matched a scenario, with that scenario's integer id (its position in the scenarios vector, from 1). |
 | `intermediate_outputs/parcel_mask_[name].tif` | The scenario id of the parcel at each pixel (0 outside parcels). Rasters on the same grid share one mask, named after the first of them. |
 | `wallpaper_scenarios_report.html` | When run from the Workbench, a report comparing each input raster with its wallpapered output. |

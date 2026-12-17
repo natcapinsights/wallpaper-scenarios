@@ -39,10 +39,12 @@ def report(
     Returns:
         ``None``
     """
-    rasters = model_spec.get_input("rasters_table_path").get_validated_dataframe(
-        args_dict["rasters_table_path"]
-    )["raster_path"]
-    input_spec = model_spec.get_input("rasters_table_path").get_column("raster_path")
+    # Imported here: the model spec imports this module while it is being
+    # built, so a top-level import of the model module would be circular.
+    from .wallpaper_scenarios import rasters_to_wallpaper
+
+    rasters = rasters_to_wallpaper(args_dict)
+    input_spec = model_spec.get_input("raster_path")
     output_spec = model_spec.get_output("wallpaper_[NAME]")
 
     sections = []

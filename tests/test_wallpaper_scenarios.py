@@ -88,10 +88,19 @@ def args(tmp_path):
     return {
         "workspace_dir": str(tmp_path / "workspace"),
         "results_suffix": "",
-        "rasters_table_path": str(tmp_path / "rasters.csv"),
+        "raster_path": str(tmp_path / "lulc.tif"),
         "scenarios_vector_path": str(tmp_path / "scenarios.gpkg"),
         "parcels_vector_path": str(tmp_path / "parcels.gpkg"),
     }
+
+
+@pytest.fixture
+def table_args(args, tmp_path):
+    """The same inputs, with both rasters given by the rasters table."""
+    args = {k: v for k, v in args.items() if k != "raster_path"}
+    args["use_rasters_table"] = True
+    args["rasters_table_path"] = str(tmp_path / "rasters.csv")
+    return args
 
 
 def _expected(base):
@@ -108,6 +117,22 @@ def _expected(base):
 
 def test_validate_valid_args(args):
     assert invest_wallpaper_scenarios.validate(args) == []
+
+
+def test_validate_valid_table_args(table_args):
+    assert invest_wallpaper_scenarios.validate(table_args) == []
+
+
+def test_validate_requires_raster(args):
+    del args["raster_path"]
+    warnings = invest_wallpaper_scenarios.validate(args)
+    assert [keys for keys, _ in warnings] == [["raster_path"]]
+
+
+def test_validate_requires_table_when_toggled(args):
+    args["use_rasters_table"] = True
+    warnings = invest_wallpaper_scenarios.validate(args)
+    assert ["rasters_table_path"] in [keys for keys, _ in warnings]
 
 
 def test_validate_missing_field(args, tmp_path):
@@ -129,7 +154,21 @@ def test_validate_duplicate_scenario(args, tmp_path):
     assert "more than once" in warnings[0][1]
 
 
-def test_execute(args):
+def test_execute_single_raster(args):
+    registry = invest_wallpaper_scenarios.execute(args)
+    workspace = Path(args["workspace_dir"])
+
+    # The output is named after the raster file.
+    output_path = Path(registry["wallpaper_[NAME]"]["lulc"])
+    assert output_path == workspace / "lulc_wallpaper.tif"
+    assert list(registry["wallpaper_[NAME]"]) == ["lulc"]
+    base = gdal.Open(args["raster_path"]).ReadAsArray()
+    np.testing.assert_array_equal(
+        gdal.Open(str(output_path)).ReadAsArray(), _expected(base))
+
+
+def test_execute_rasters_table(table_args):
+    args = table_args
     registry = invest_wallpaper_scenarios.execute(args)
     workspace = Path(args["workspace_dir"])
 
